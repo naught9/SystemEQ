@@ -23,6 +23,13 @@ extension OSStatus {
     }
 }
 
+extension AudioObjectPropertySelector {
+    /// Property selectors are four characters too, e.g. 'tfmt'.
+    var fourCharCode: String {
+        OSStatus(bitPattern: self).fourCharCode
+    }
+}
+
 extension AudioObjectPropertyAddress {
     init(_ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) {
         self.init(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
@@ -38,7 +45,7 @@ extension AudioObjectID {
         var address = AudioObjectPropertyAddress(selector)
         var value = value
         var size = UInt32(MemoryLayout<Value>.size)
-        try check(AudioObjectGetPropertyData(self, &address, 0, nil, &size, &value), "Reading property \(selector)")
+        try check(AudioObjectGetPropertyData(self, &address, 0, nil, &size, &value), "Reading property \(selector.fourCharCode)")
         return value
     }
 
@@ -46,7 +53,7 @@ extension AudioObjectID {
         var address = AudioObjectPropertyAddress(selector)
         var value: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        try check(AudioObjectGetPropertyData(self, &address, 0, nil, &size, &value), "Reading property \(selector)")
+        try check(AudioObjectGetPropertyData(self, &address, 0, nil, &size, &value), "Reading property \(selector.fourCharCode)")
         return value?.takeRetainedValue() as String? ?? ""
     }
 
@@ -54,10 +61,19 @@ extension AudioObjectID {
     func readObjectList(_ selector: AudioObjectPropertySelector) throws -> [AudioObjectID] {
         var address = AudioObjectPropertyAddress(selector)
         var size: UInt32 = 0
-        try check(AudioObjectGetPropertyDataSize(self, &address, 0, nil, &size), "Reading the size of property \(selector)")
+        try check(AudioObjectGetPropertyDataSize(self, &address, 0, nil, &size), "Reading the size of property \(selector.fourCharCode)")
         var objects = [AudioObjectID](repeating: .unknown, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        try check(AudioObjectGetPropertyData(self, &address, 0, nil, &size, &objects), "Reading property \(selector)")
+        try check(AudioObjectGetPropertyData(self, &address, 0, nil, &size, &objects), "Reading property \(selector.fourCharCode)")
         return Array(objects.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
+    }
+
+    /// Whether any process other than `excluded` is playing audio, muted by a tap or not.
+    /// Answers yes if the processes can't be read, so a failed check never hides a stall.
+    static func otherProcessIsRunningOutput(excluding excluded: AudioObjectID) -> Bool {
+        guard let processes = try? system.readObjectList(kAudioHardwarePropertyProcessObjectList) else { return true }
+        return processes.contains { process in
+            process != excluded && ((try? process.read(kAudioProcessPropertyIsRunningOutput, default: UInt32(0))) ?? 0) != 0
+        }
     }
 
     static func defaultOutputDevice() throws -> AudioDeviceID {

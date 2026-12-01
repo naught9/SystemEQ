@@ -13,7 +13,8 @@ private let log = Logger(subsystem: "com.jakemclain.SystemEQ", category: "audio"
 /// aggregate device built on the current default output device plays the processed audio.
 /// If this app quits or crashes, macOS removes the tap and audio goes straight to the device again.
 /// The tap keeps muting while it exists even if our playback stops, so a watchdog removes it
-/// when the render callback stalls, and the chain is rebuilt when Core Audio or the device restarts.
+/// when the render callback stalls while other apps are playing, and the chain is rebuilt when
+/// Core Audio or the device restarts.
 @Observable @MainActor
 final class SystemAudioEQ {
     enum State: Equatable {
@@ -28,6 +29,8 @@ final class SystemAudioEQ {
     let meterBuffer = AudioRingBuffer()
     private(set) var sampleRate = 48_000.0
 
+    /// This app's Core Audio process, which the tap excludes.
+    private var ownProcess = AudioObjectID.unknown
     private var tapID = AudioObjectID.unknown
     private var tapUID: String?
     /// UIDs of every tap we've created that isn't confirmed destroyed. A tap created while Core Audio
@@ -51,9 +54,10 @@ final class SystemAudioEQ {
     private var deviceChange: DispatchWorkItem?
     private var deviceChangeForced = false
     private var consecutiveFailures = 0
-    /// Set once retries are exhausted. Nothing rebuilds until the user turns the EQ on again
-    /// or Core Audio restarts, so a persistent problem can't keep cutting audio out.
-    private var gaveUp = false
+    /// The default output device when retries ran out. Nothing rebuilds until the user switches to
+    /// another output, turns the EQ on again or Core Audio restarts, so a persistent problem can't
+    /// keep cutting audio out.
+    private var gaveUpOn: AudioObjectID?
     private var recoveringServiceRestart = false
 
     /// How long the render callback may go uncalled before the tap is removed.
@@ -73,7 +77,7 @@ final class SystemAudioEQ {
     func start() {
         stop()
         consecutiveFailures = 0
-        gaveUp = false
+        gaveUpOn = nil
         watchSystem()
         rebuild()
     }
@@ -103,20 +107,21 @@ final class SystemAudioEQ {
             try build()
         } catch {
             log.error("Starting failed: \(error.localizedDescription, privacy: .public)")
-            tearDown()
-            state = .failed(error.localizedDescription)
-            scheduleRetry()
+            fail(error.localizedDescription)
         }
     }
 
-    /// Tries again after a stall or failed start, backing off, and gives up so a persistent
-    /// problem leaves audio playing unprocessed instead of cutting out over and over.
-    private func scheduleRetry() {
+    /// Removes the chain so system audio plays unprocessed, then tries again after a delay, backing off.
+    /// Gives up after a few attempts so a persistent problem doesn't keep cutting audio out.
+    private func fail(_ reason: String) {
+        tearDown()
         guard consecutiveFailures < Self.retryDelays.count else {
             log.error("Giving up after \(self.consecutiveFailures, privacy: .public) attempts")
-            gaveUp = true
+            gaveUpOn = (try? AudioObjectID.defaultOutputDevice()) ?? .unknown
+            state = .failed("\(reason). Switch outputs or turn the EQ off and on to try again.")
             return
         }
+        state = .failed("\(reason). Retrying…")
         let delay = Self.retryDelays[consecutiveFailures]
         consecutiveFailures += 1
         let work = DispatchWorkItem { [weak self] in
@@ -131,17 +136,25 @@ final class SystemAudioEQ {
 
     /// Rebuilds once a burst of device notifications settles. Unless `force` is set (a device died),
     /// the rebuild is skipped when we're already playing on the default output device.
+    /// After giving up, only a switch to a different output starts over.
     private func scheduleDeviceRebuild(force: Bool) {
-        guard !gaveUp else { return }
         deviceChangeForced = deviceChangeForced || force
         deviceChange?.cancel()
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, !self.systemListeners.isEmpty, !self.recoveringServiceRestart, !self.gaveUp else { return }
+                guard let self, !self.systemListeners.isEmpty, !self.recoveringServiceRestart else { return }
                 let forced = self.deviceChangeForced
                 self.deviceChangeForced = false
                 self.deviceChange = nil
-                if !forced, self.isRunning, (try? AudioObjectID.defaultOutputDevice()) == self.outputDevice { return }
+                let device = try? AudioObjectID.defaultOutputDevice()
+                if let gaveUpOn = self.gaveUpOn {
+                    guard let device, device != gaveUpOn else { return }
+                    log.info("The output changed after giving up; starting over")
+                    self.gaveUpOn = nil
+                    self.consecutiveFailures = 0
+                } else if !forced, self.isRunning, device == self.outputDevice {
+                    return
+                }
                 self.rebuild()
             }
         }
@@ -155,7 +168,8 @@ final class SystemAudioEQ {
         let outputName = (try? outputDevice.readString(kAudioObjectPropertyName)) ?? outputUID
 
         // Exclude ourselves, or the tap would capture the processed audio we play and feed it back in.
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [try AudioObjectID.currentProcess()])
+        ownProcess = try AudioObjectID.currentProcess()
+        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [ownProcess])
         description.name = "SystemEQ"
         description.uuid = UUID()
         description.isPrivate = true
@@ -285,9 +299,10 @@ final class SystemAudioEQ {
 
     // MARK: Watchdog
 
-    /// Checks that the render callback is still being called. A running aggregate is called
-    /// continuously, even when nothing is playing, so a stall means our output has stopped
-    /// while the tap still mutes everything else.
+    /// Checks that the render callback is being called whenever another app plays audio. Tap auto-start
+    /// holds the aggregate back until something plays, and the callback may stop when nothing is,
+    /// which is harmless: there's nothing to mute. A stall while an app plays means it's being muted
+    /// and our output isn't replacing it.
     private func startWatchdog() {
         lastCycles = heartbeat.cycles.load(ordering: .relaxed)
         lastCycleTime = .now
@@ -312,11 +327,14 @@ final class SystemAudioEQ {
             if now - builtAt > .seconds(10) { consecutiveFailures = 0 }
             return
         }
+        // The stall clock only runs while another app plays, so starting to play gets the full limit.
+        guard AudioObjectID.otherProcessIsRunningOutput(excluding: ownProcess) else {
+            lastCycleTime = now
+            return
+        }
         guard now - lastCycleTime > Self.stallLimit else { return }
-        log.error("The render callback stalled; removing the tap so system audio isn't muted")
-        tearDown()
-        state = .failed("Audio stopped responding. Retrying…")
-        scheduleRetry()
+        log.error("The render callback stalled while audio was playing; removing the tap so system audio isn't muted")
+        fail("Audio stopped responding")
     }
 
     // MARK: Listeners
@@ -346,7 +364,7 @@ final class SystemAudioEQ {
                         guard let self, self.recoveringServiceRestart else { return }
                         self.recoveringServiceRestart = false
                         self.consecutiveFailures = 0
-                        self.gaveUp = false
+                        self.gaveUpOn = nil
                         self.rebuild()
                     }
                 }
